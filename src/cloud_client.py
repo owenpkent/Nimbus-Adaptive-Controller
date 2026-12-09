@@ -10,7 +10,10 @@ Authentication Flow
 1. User opens File → Account → Sign In
 2. App opens system browser to the Nimbus auth page
 3. User signs in via email/password, Google OAuth, or Facebook OAuth
-4. Browser redirects to ``nimbus://auth?token=...`` (custom URL scheme)
+   The app adds a random single-use ``state`` to the auth URL.
+4. Browser redirects to ``nimbus://auth?token=...`` (custom URL scheme); the
+   web auth page must return ``state`` unchanged in that URL.  A callback
+   without the matching, unexpired ``state`` is rejected.
 5. App receives the token and stores it in the OS credential vault (keyring)
 6. All subsequent API calls use the bearer token
 7. Token is refreshed silently in the background
@@ -42,13 +45,16 @@ Usage::
 from __future__ import annotations
 
 import json
+import hmac
 import logging
 import os
+import secrets
 import sys
+import time
 import webbrowser
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlencode
 
 from PySide6.QtCore import QObject, Signal, Slot, QTimer
@@ -79,6 +85,9 @@ CALLBACK_URL = f"{CALLBACK_SCHEME}://auth/callback"
 KEYRING_SERVICE = "NimbusAdaptiveController"
 KEYRING_ACCESS_TOKEN = "access_token"
 KEYRING_REFRESH_TOKEN = "refresh_token"
+
+# How long a browser login's ``state`` stays valid for the callback.
+OAUTH_STATE_TTL_S = 10 * 60
 
 # Token refresh interval: 50 minutes (tokens typically expire in 60 min)
 TOKEN_REFRESH_INTERVAL_MS = 50 * 60 * 1000
@@ -148,6 +157,9 @@ class CloudClient(QObject):
         self._user: Optional[Dict[str, Any]] = None
         self._tier: str = "free"
 
+        # Pending browser login: (state, time.monotonic() when issued).
+        self._oauth_state: Optional[Tuple[str, float]] = None
+
         # Token refresh timer
         self._refresh_timer = QTimer(self)
         self._refresh_timer.setInterval(TOKEN_REFRESH_INTERVAL_MS)
@@ -216,17 +228,24 @@ class CloudClient(QObject):
 
         The browser will redirect back to ``nimbus://auth/callback?token=...``
         which the app intercepts via the registered custom URL scheme.
+
+        A random single-use ``state`` is sent with the request and must come
+        back unchanged in the callback (see :meth:`handle_oauth_callback`).
+        Starting a new login replaces any pending one.
         """
         if provider not in OAUTH_PROVIDERS:
             logger.warning("Unsupported OAuth provider: %s", provider)
             return
 
+        state = secrets.token_urlsafe(32)
+        self._oauth_state = (state, time.monotonic())
         params = {
             "provider": provider,
             "redirect_to": CALLBACK_URL,
+            "state": state,
         }
         url = f"{WEB_AUTH_URL}?{urlencode(params)}"
-        logger.info("Opening browser for %s login: %s", provider, url)
+        logger.info("Opening browser for %s login.", provider)
         webbrowser.open(url)
 
     def login_with_email(self, email: str, password: str) -> bool:
@@ -323,18 +342,44 @@ class CloudClient(QObject):
         ----------
         token_fragment : str
             The URL fragment or query string from ``nimbus://auth/callback?...``
-            Expected to contain ``access_token`` and ``refresh_token``.
+            Expected to contain ``access_token``, ``refresh_token`` and the
+            ``state`` issued by :meth:`login_with_browser`.
 
         Returns
         -------
         bool
-            True if the callback was processed successfully.
+            True if the callback was processed successfully.  False if the
+            ``state`` is missing, wrong, expired or already used, or the
+            tokens are absent.  The pending state is consumed by the callback
+            that matches it; a rejected callback leaves it pending.
         """
         try:
             from urllib.parse import parse_qs, urlparse
 
             parsed = urlparse(token_fragment)
             params = parse_qs(parsed.query or parsed.fragment)
+
+            # A callback counts only if it carries the state of the login this
+            # app started.  A callback that fails the check leaves the pending
+            # login alone, so a forged ``nimbus://`` URL cannot cancel a real
+            # sign-in; the state is consumed by the callback that matches it.
+            pending = self._oauth_state
+            returned = params.get("state", [None])[0]
+            if returned is None:
+                logger.warning("OAuth callback rejected: missing state.")
+                return False
+            if pending is None:
+                logger.warning("OAuth callback rejected: no login in progress.")
+                return False
+            expected, issued_at = pending
+            if time.monotonic() - issued_at > OAUTH_STATE_TTL_S:
+                self._oauth_state = None
+                logger.warning("OAuth callback rejected: login attempt expired.")
+                return False
+            if not hmac.compare_digest(returned.encode("utf-8"), expected.encode("utf-8")):
+                logger.warning("OAuth callback rejected: state mismatch.")
+                return False
+            self._oauth_state = None
 
             access_token = params.get("access_token", [None])[0]
             refresh_token = params.get("refresh_token", [None])[0]

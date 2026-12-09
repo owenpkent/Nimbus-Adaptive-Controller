@@ -87,6 +87,8 @@ Sign in with your existing Facebook account.
 
 OAuth callbacks use the `nimbus://` custom URL scheme, registered by the NSIS installer. When the browser redirects to `nimbus://auth/callback?token=...`, Windows routes it back to the running Nimbus app.
 
+The app adds a random, single-use `state` query parameter (valid for 10 minutes) to the auth page URL. The web auth page must return it unchanged in the `nimbus://auth/callback` URL, and the app rejects any callback without the matching `state`.
+
 **For development** (without installer):
 - The URL scheme must be registered manually in the Windows Registry
 - Or use email/password login which doesn't require the URL scheme

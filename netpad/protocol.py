@@ -166,7 +166,9 @@ def key_fingerprint(key: bytes) -> str:
 def write_key(path: str, key: Optional[bytes] = None) -> bytes:
     """Write a new key as hex, readable only by its owner where the OS allows."""
     key = key or new_key()
-    with open(path, "w", encoding="ascii") as fh:
+    # Create with 0600 from the first instant (O_TRUNC keeps the old "w" semantics).
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0)
+    with os.fdopen(os.open(path, flags, 0o600), "w", encoding="ascii") as fh:
         fh.write(key.hex() + "\n")
     if sys.platform != "win32":
         os.chmod(path, 0o600)

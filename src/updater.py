@@ -54,6 +54,7 @@ import os
 import re
 import webbrowser
 from typing import Any, Dict, Optional, Tuple
+from urllib.parse import unquote, urlparse
 
 from PySide6.QtCore import QObject, Signal, Slot, QTimer, QUrl
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
@@ -70,6 +71,63 @@ VERSION_URL = os.environ.get("NIMBUS_VERSION_URL", DEFAULT_VERSION_URL)
 
 # Default download page if manifest doesn't specify one.
 DEFAULT_DOWNLOAD_URL = "https://github.com/owenpkent/Nimbus-Adaptive-Controller/releases/latest"
+
+# Hosts a manifest's ``download_url`` may point at: the hosts of
+# DEFAULT_VERSION_URL and DEFAULT_DOWNLOAD_URL.  github.com is further
+# limited to this project's owner/repo path (see ``is_safe_download_url``).
+_GITHUB_HOST = "github.com"
+_ALLOWED_DOWNLOAD_HOSTS = frozenset({"nimbus.app", "www.nimbus.app", _GITHUB_HOST})
+_GITHUB_REPO_PREFIX = urlparse(DEFAULT_DOWNLOAD_URL).path.lower().rstrip("/").rsplit("/releases", 1)[0]
+
+
+def is_safe_download_url(url: object) -> bool:
+    """
+    Return whether an update manifest's download URL is safe to open.
+
+    Parameters
+    ----------
+    url : object
+        The value taken from the manifest; anything other than ``str`` is
+        refused.
+
+    Returns
+    -------
+    bool
+        True only for an ``https`` URL without credentials whose host is
+        ``nimbus.app``, ``www.nimbus.app`` or ``github.com``.  A
+        ``github.com`` URL must also lie under this project's repository.
+    """
+    if not isinstance(url, str) or not url or any(c.isspace() or c == "\\" for c in url):
+        return False
+    try:
+        parsed = urlparse(url)
+        port = parsed.port
+    except ValueError:
+        return False
+    if parsed.scheme != "https" or "@" in parsed.netloc or port not in (None, 443):
+        return False
+    host = (parsed.hostname or "").lower()
+    if host not in _ALLOWED_DOWNLOAD_HOSTS:
+        return False
+    # A browser resolves "." and ".." segments (percent-encoded or not) before
+    # it sends the request, which would walk out of the repository prefix.
+    if any(segment in (".", "..") for segment in unquote(parsed.path).split("/")):
+        return False
+    if host == _GITHUB_HOST:
+        path = parsed.path.lower()
+        return path == _GITHUB_REPO_PREFIX or path.startswith(_GITHUB_REPO_PREFIX + "/")
+    return True
+
+
+def _describe_rejected_url(url: object) -> str:
+    """Return only the scheme and host of a rejected URL, for logging."""
+    try:
+        parsed = urlparse(url) if isinstance(url, str) else None
+        if parsed is not None:
+            return f"scheme={parsed.scheme!r} host={parsed.hostname!r}"
+    except ValueError:
+        pass
+    return "unparseable"
 
 # How long after startup (ms) to check for updates — slight delay to let the
 # UI finish loading before hitting the network.
@@ -334,7 +392,12 @@ class UpdateChecker(QObject):
     @Slot()
     def open_download_page(self) -> None:
         """Open the download page for the latest version in the system browser."""
-        webbrowser.open(self._download_url)
+        url = self._download_url
+        if not is_safe_download_url(url):
+            logger.warning("Refusing download URL (%s); using the default.",
+                           _describe_rejected_url(url))
+            url = DEFAULT_DOWNLOAD_URL
+        webbrowser.open(url)
 
     @Slot()
     def dismiss(self) -> None:
@@ -376,7 +439,12 @@ class UpdateChecker(QObject):
             return
 
         self._latest_version = target_version
-        self._download_url = manifest.get("download_url", DEFAULT_DOWNLOAD_URL)
+        download_url = manifest.get("download_url", DEFAULT_DOWNLOAD_URL)
+        if not is_safe_download_url(download_url):
+            logger.warning("Ignoring manifest download_url (%s); using the default.",
+                           _describe_rejected_url(download_url))
+            download_url = DEFAULT_DOWNLOAD_URL
+        self._download_url = download_url
         self._release_notes = manifest.get("release_notes", "")
 
         # Check if current version is below minimum supported
