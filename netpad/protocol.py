@@ -166,12 +166,15 @@ def key_fingerprint(key: bytes) -> str:
 def write_key(path: str, key: Optional[bytes] = None) -> bytes:
     """Write a new key as hex, readable only by its owner where the OS allows."""
     key = key or new_key()
-    # Create with 0600 from the first instant (O_TRUNC keeps the old "w" semantics).
+    # A new file is created with mode 0600.  An existing one is emptied and
+    # narrowed to 0600 before the key goes into it, so the key is never in a
+    # file with wider permissions.  Windows has no such mode bits.
     flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0)
-    with os.fdopen(os.open(path, flags, 0o600), "w", encoding="ascii") as fh:
+    fd = os.open(path, flags, 0o600)
+    with os.fdopen(fd, "w", encoding="ascii") as fh:
+        if sys.platform != "win32":
+            os.fchmod(fd, 0o600)
         fh.write(key.hex() + "\n")
-    if sys.platform != "win32":
-        os.chmod(path, 0o600)
     return key
 
 

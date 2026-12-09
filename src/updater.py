@@ -54,7 +54,7 @@ import os
 import re
 import webbrowser
 from typing import Any, Dict, Optional, Tuple
-from urllib.parse import unquote, urlparse
+from urllib.parse import unquote, urlsplit
 
 from PySide6.QtCore import QObject, Signal, Slot, QTimer, QUrl
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
@@ -74,10 +74,14 @@ DEFAULT_DOWNLOAD_URL = "https://github.com/owenpkent/Nimbus-Adaptive-Controller/
 
 # Hosts a manifest's ``download_url`` may point at: the hosts of
 # DEFAULT_VERSION_URL and DEFAULT_DOWNLOAD_URL.  github.com is further
-# limited to this project's owner/repo path (see ``is_safe_download_url``).
+# limited to this project's releases pages (see ``is_safe_download_url``):
+# other paths under a repository, such as raw files at a commit, can serve
+# content its owner never published.
 _GITHUB_HOST = "github.com"
 _ALLOWED_DOWNLOAD_HOSTS = frozenset({"nimbus.app", "www.nimbus.app", _GITHUB_HOST})
-_GITHUB_REPO_PREFIX = urlparse(DEFAULT_DOWNLOAD_URL).path.lower().rstrip("/").rsplit("/releases", 1)[0]
+_GITHUB_RELEASES_PREFIX = (
+    urlsplit(DEFAULT_DOWNLOAD_URL).path.lower().rstrip("/").rsplit("/releases", 1)[0] + "/releases"
+)
 
 
 def is_safe_download_url(url: object) -> bool:
@@ -95,12 +99,17 @@ def is_safe_download_url(url: object) -> bool:
     bool
         True only for an ``https`` URL without credentials whose host is
         ``nimbus.app``, ``www.nimbus.app`` or ``github.com``.  A
-        ``github.com`` URL must also lie under this project's repository.
+        ``github.com`` URL must also lie under this project's releases
+        pages.  Only printable ASCII is accepted, with no backslash.
     """
-    if not isinstance(url, str) or not url or any(c.isspace() or c == "\\" for c in url):
+    if not isinstance(url, str) or not url:
+        return False
+    # Printable ASCII only: no spaces, control characters (a NUL makes the
+    # Windows shell call raise) or backslashes, which browsers read as "/".
+    if any(not ("!" <= c <= "~") or c == "\\" for c in url):
         return False
     try:
-        parsed = urlparse(url)
+        parsed = urlsplit(url)
         port = parsed.port
     except ValueError:
         return False
@@ -115,14 +124,14 @@ def is_safe_download_url(url: object) -> bool:
         return False
     if host == _GITHUB_HOST:
         path = parsed.path.lower()
-        return path == _GITHUB_REPO_PREFIX or path.startswith(_GITHUB_REPO_PREFIX + "/")
+        return path == _GITHUB_RELEASES_PREFIX or path.startswith(_GITHUB_RELEASES_PREFIX + "/")
     return True
 
 
 def _describe_rejected_url(url: object) -> str:
     """Return only the scheme and host of a rejected URL, for logging."""
     try:
-        parsed = urlparse(url) if isinstance(url, str) else None
+        parsed = urlsplit(url) if isinstance(url, str) else None
         if parsed is not None:
             return f"scheme={parsed.scheme!r} host={parsed.hostname!r}"
     except ValueError:

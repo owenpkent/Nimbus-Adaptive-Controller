@@ -78,6 +78,27 @@ class OAuthStateTests(unittest.TestCase):
         self.assertTrue(self.client.handle_oauth_callback(self._callback(state)))
         self.assertEqual(self.client._access_token, "AT")
 
+    def test_state_in_query_and_tokens_in_fragment(self):
+        # What an implicit-flow provider sends when the state rides on redirect_to.
+        state = self._login()
+        url = "nimbus://auth/callback?state=" + state + "#access_token=AT&refresh_token=RT"
+        self.assertTrue(self.client.handle_oauth_callback(url))
+        self.assertEqual(self.client._access_token, "AT")
+        self.assertEqual(self.client._refresh_token, "RT")
+
+    def test_everything_in_the_fragment(self):
+        state = self._login()
+        url = "nimbus://auth/callback#access_token=AT&refresh_token=RT&state=" + state
+        self.assertTrue(self.client.handle_oauth_callback(url))
+        self.assertEqual(self.client._access_token, "AT")
+
+    def test_matching_state_without_tokens_keeps_the_login_pending(self):
+        state = self._login()
+        self.assertFalse(self.client.handle_oauth_callback("nimbus://auth/callback?state=" + state))
+        self._assert_untouched()
+        # The state was not spent on the incomplete callback.
+        self.assertTrue(self.client.handle_oauth_callback(self._callback(state)))
+
     def test_reused_state_rejected(self):
         state = self._login()
         self.assertTrue(self.client.handle_oauth_callback(self._callback(state)))

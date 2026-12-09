@@ -11,9 +11,12 @@ Authentication Flow
 2. App opens system browser to the Nimbus auth page
 3. User signs in via email/password, Google OAuth, or Facebook OAuth
    The app adds a random single-use ``state`` to the auth URL.
-4. Browser redirects to ``nimbus://auth?token=...`` (custom URL scheme); the
-   web auth page must return ``state`` unchanged in that URL.  A callback
-   without the matching, unexpired ``state`` is rejected.
+4. Browser redirects to ``nimbus://auth/callback`` (custom URL scheme) with
+   ``access_token``, ``refresh_token`` and ``state`` in its query or
+   fragment; the web auth page must return ``state`` unchanged.  A callback
+   without the matching, unexpired ``state`` is rejected.  The callback has
+   to reach the instance that started the login, because the state is held
+   in memory; nothing forwards it there yet (see docs/setup/ACCOUNTS.md).
 5. App receives the token and stores it in the OS credential vault (keyring)
 6. All subsequent API calls use the bearer token
 7. Token is refreshed silently in the background
@@ -226,8 +229,8 @@ class CloudClient(QObject):
             OAuth provider: ``"google"``, ``"facebook"``, or ``"email"``.
             For ``"email"``, the web page shows an email/password form.
 
-        The browser will redirect back to ``nimbus://auth/callback?token=...``
-        which the app intercepts via the registered custom URL scheme.
+        The browser will redirect back to ``nimbus://auth/callback`` with the
+        tokens and the ``state``, through the registered custom URL scheme.
 
         A random single-use ``state`` is sent with the request and must come
         back unchanged in the callback (see :meth:`handle_oauth_callback`).
@@ -341,9 +344,10 @@ class CloudClient(QObject):
         Parameters
         ----------
         token_fragment : str
-            The URL fragment or query string from ``nimbus://auth/callback?...``
-            Expected to contain ``access_token``, ``refresh_token`` and the
-            ``state`` issued by :meth:`login_with_browser`.
+            The callback URL, ``nimbus://auth/callback`` with its query and
+            fragment.  Between them they must carry ``access_token``,
+            ``refresh_token`` and the ``state`` issued by
+            :meth:`login_with_browser`.
 
         Returns
         -------
@@ -351,18 +355,25 @@ class CloudClient(QObject):
             True if the callback was processed successfully.  False if the
             ``state`` is missing, wrong, expired or already used, or the
             tokens are absent.  The pending state is consumed by the callback
-            that matches it; a rejected callback leaves it pending.
+            that matches it and carries the tokens; a rejected callback
+            leaves it pending.
         """
         try:
             from urllib.parse import parse_qs, urlparse
 
+            # The parameters may arrive in the query, the fragment, or split
+            # between them (an implicit-flow provider puts the tokens in the
+            # fragment while ``state`` rides on the redirect's query), so read
+            # both.  The query wins when a name is in both.
             parsed = urlparse(token_fragment)
-            params = parse_qs(parsed.query or parsed.fragment)
+            params = parse_qs(parsed.fragment)
+            params.update(parse_qs(parsed.query))
 
             # A callback counts only if it carries the state of the login this
-            # app started.  A callback that fails the check leaves the pending
-            # login alone, so a forged ``nimbus://`` URL cannot cancel a real
-            # sign-in; the state is consumed by the callback that matches it.
+            # app started.  A callback that is rejected for any reason leaves
+            # the pending login alone, so a forged ``nimbus://`` URL cannot
+            # cancel a real sign-in; the state is consumed only by the callback
+            # that both matches it and carries the tokens.
             pending = self._oauth_state
             returned = params.get("state", [None])[0]
             if returned is None:
@@ -379,7 +390,6 @@ class CloudClient(QObject):
             if not hmac.compare_digest(returned.encode("utf-8"), expected.encode("utf-8")):
                 logger.warning("OAuth callback rejected: state mismatch.")
                 return False
-            self._oauth_state = None
 
             access_token = params.get("access_token", [None])[0]
             refresh_token = params.get("refresh_token", [None])[0]
@@ -387,6 +397,7 @@ class CloudClient(QObject):
             if not access_token:
                 logger.warning("OAuth callback missing access_token.")
                 return False
+            self._oauth_state = None
 
             # Fetch user info with the token
             self._access_token = access_token
